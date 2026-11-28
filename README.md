@@ -7,7 +7,7 @@ On Court is a responsive NBA player tracking app that monitors live game data an
 - Search for players or browse team rosters
 - Track up to five players at the same time
 - View live scores, schedules, and player stats
-- Receive desktop notifications and sound alerts
+- Install as a PWA and receive local notifications and sound alerts
 - Save watchlists and settings locally in your browser
 
 ## Getting Started
@@ -28,7 +28,7 @@ npm start
 
 ## Data
 
-On Court uses publicly available ESPN data. Watchlists, settings, and activity history are stored in browser localStorage.
+On Court uses publicly available ESPN data. Watchlists, settings, and activity history are stored in browser localStorage. Notifications are generated locally while the app is running; the operating system may throttle or suspend background refresh.
 
 ## License
 

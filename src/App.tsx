@@ -37,6 +37,7 @@ import {
   getTeams,
   searchPlayers,
 } from './lib/espn'
+import { showLocalNotification } from './lib/notifications'
 import type { Activity, Game, Player, PlayerTracking, Settings, Team } from './types'
 import Watchlist from './Watchlist'
 
@@ -415,7 +416,7 @@ function SettingsCard({ settings, monitoring, onNotifications, onSound, onInterv
         </select>
       </div>
       <button className="test-alert" onClick={onTest}><Zap size={16} />发送测试提醒<ArrowUpRight size={15} /></button>
-      <p className="settings-note"><ShieldCheck size={14} />提醒记录保存在本机。提示音需至少点击页面一次以通过浏览器授权；后台可能降低刷新频率。</p>
+      <p className="settings-note"><ShieldCheck size={14} />提醒记录保存在本机。提示音需至少点击页面一次；可添加到主屏幕。请保持应用运行，锁屏、系统清理或长时间后台可能暂停提醒。</p>
     </section>
   )
 }
@@ -557,15 +558,32 @@ export default function App() {
     return () => window.clearInterval(timer)
   }, [monitoring, refresh, settings.interval])
 
-  const sendNotification = useCallback((title: string, body: string, options: { test?: boolean; playerId: string; gameId?: string }) => {
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (monitoring && document.visibilityState === 'visible') void refresh()
+    }
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (monitoring && event.persisted) void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('pageshow', onPageShow)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('pageshow', onPageShow)
+    }
+  }, [monitoring, refresh])
+
+  const sendNotification = useCallback(async (title: string, body: string, options: { playerId: string; gameId?: string }) => {
+    let delivered = false
     if (settings.notifications && 'Notification' in window && Notification.permission === 'granted') {
-      try {
-        new Notification(title, { body, icon: '/favicon.svg', tag: options.test ? 'oncourt-test' : `oncourt-${options.playerId}-${options.gameId}-${Date.now()}` })
-      } catch {
-        setToast('系统通知不可用，已改为页面内提醒')
-      }
+      delivered = await showLocalNotification(title, {
+        body,
+        tag: `oncourt-${options.playerId}-${options.gameId}-${Date.now()}`,
+      })
+      if (!delivered) setToast('系统通知不可用，已改为页面内提醒')
     }
     if (settings.sound) playTone()
+    return delivered
   }, [settings])
 
   useEffect(() => {
@@ -578,7 +596,7 @@ export default function App() {
       const stateKey = `${subscription.id}:${trackedGame.id}`
       const isCurrentlyOnCourt = tracked.status.isOnCourt
       if (monitoring && isCurrentlyOnCourt && !previousStates[stateKey]) {
-        sendNotification('正在场上！', `${subscription.chineseName} 正在 ${trackedGame.away.abbreviation} vs ${trackedGame.home.abbreviation} 的比赛中出场。`, { playerId: subscription.id, gameId: trackedGame.id })
+        void sendNotification('正在场上！', `${subscription.chineseName} 正在 ${trackedGame.away.abbreviation} vs ${trackedGame.home.abbreviation} 的比赛中出场。`, { playerId: subscription.id, gameId: trackedGame.id })
         setToast(`${subscription.chineseName} 现在正在场上`)
         addActivity('alert', '上场提醒已发送', `${subscription.chineseName} · ${trackedGame.away.abbreviation} vs ${trackedGame.home.abbreviation}`)
       }
@@ -678,9 +696,22 @@ export default function App() {
   }
 
   const testNotification = () => {
-    sendNotification('On Court 测试提醒', `设置成功！你关注的 ${subscriptions.length} 位球员上场时会这样提醒你。`, { test: true, playerId: player.id, gameId: game?.id })
-    setToast('测试提醒已发送')
-    addActivity('alert', '测试提醒已发送', '通知与提示音工作正常')
+    if (!('Notification' in window) || Notification.permission !== 'granted') {
+      setToast('请先开启浏览器通知')
+      return
+    }
+    void showLocalNotification('On Court 测试提醒', {
+      body: `设置成功！你关注的 ${subscriptions.length} 位球员上场时会这样提醒你。`,
+      tag: 'oncourt-test',
+    }).then((delivered) => {
+      if (!delivered) {
+        setToast('系统通知不可用，请检查浏览器通知权限')
+        return
+      }
+      if (settings.sound) playTone()
+      setToast('测试提醒已发送')
+      addActivity('alert', '测试提醒已发送', '系统通知已触发')
+    })
   }
 
   const nextRefresh = lastSync && monitoring
