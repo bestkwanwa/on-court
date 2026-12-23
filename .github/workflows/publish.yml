@@ -1,4 +1,4 @@
-name: Build & Push ARM64 Image
+name: Build, Push & Deploy to Mac mini
 
 on:
   push:
@@ -46,3 +46,46 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Connect to Tailscale (ephemeral tag:ci)
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Trigger Mac mini pull & restart
+        env:
+          MACMINI_TS_IP: ${{ secrets.MACMINI_TS_IP }}
+          MACMINI_USER: ${{ secrets.MACMINI_USER }}
+          MACMINI_DEPLOY_KEY: ${{ secrets.MACMINI_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACMINI_TS_IP" ] || [ -z "$MACMINI_USER" ] || [ -z "$MACMINI_DEPLOY_KEY" ]; then
+            echo "Missing one or more required deployment secrets (MACMINI_TS_IP / MACMINI_USER / MACMINI_DEPLOY_KEY)." >&2
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+          printf '%s\n' "$MACMINI_DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          # Warm up Tailscale tunnel path before SSH
+          tailscale ping -c 1 --timeout 15s "$MACMINI_TS_IP" >/dev/null 2>&1 || true
+
+          # Triggers the fixed ForceCommand script on Mac mini (cannot open shell or run arbitrary commands)
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=10 \
+            -o BatchMode=yes \
+            "${MACMINI_USER}@${MACMINI_TS_IP}"
