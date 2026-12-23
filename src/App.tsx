@@ -45,6 +45,7 @@ type View = 'dashboard' | 'games' | 'settings'
 
 const MAX_SUBSCRIPTIONS = 5
 const DEFAULT_SETTINGS: Settings = { notifications: false, sound: true, interval: 30 }
+const PRE_GAME_WAKE_LEAD_MS = 5 * 60 * 1000
 const PLAYER_ZH: Record<string, string> = {
   'Stephen Curry': '斯蒂芬·库里', 'Kevin Durant': '凯文·杜兰特', 'Luka Doncic': '卢卡·东契奇',
   'Jayson Tatum': '杰森·塔图姆', 'Victor Wembanyama': '维克托·文班亚马', 'Nikola Jokic': '尼古拉·约基奇',
@@ -86,6 +87,18 @@ function gameStateLabel(game: Game) {
   if (game.state === 'pre') return '未开始'
   if (game.state === 'post') return '已结束'
   return game.period > 4 ? `加时 ${game.clock}` : `第 ${game.period} 节 ${game.clock}`
+}
+
+function getPreGameWakeAt(game: Game | null): number | null {
+  if (!game || game.state !== 'pre') return null
+  const startAt = Date.parse(game.date)
+  if (!Number.isFinite(startAt)) return null
+  return startAt - PRE_GAME_WAKE_LEAD_MS
+}
+
+function isPreGameWaiting(game: Game | null, nowMs = Date.now()): boolean {
+  const wakeAt = getPreGameWakeAt(game)
+  return wakeAt !== null && nowMs < wakeAt
 }
 
 let sharedAudioContext: AudioContext | null = null
@@ -448,6 +461,9 @@ export default function App() {
   const [previewGame, setPreviewGame] = useState<Game | null>(null)
   const [toast, setToast] = useState('')
   const requestRef = useRef(0)
+  const trackingRef = useRef<Record<string, PlayerTracking>>({})
+  const prevStandbyRef = useRef(false)
+  const lastRefreshStartedRef = useRef(0)
   const onCourtStateRef = useRef<Record<string, boolean>>(readStorage('oncourt:on-court-states', {}))
   const player = subscriptions.find((item) => item.id === activePlayerId) || subscriptions[0]
   const replaceTarget = subscriptions.find((item) => item.id === replaceTargetId) || null
@@ -507,15 +523,40 @@ export default function App() {
     localStorage.setItem('oncourt:settings', JSON.stringify(settings))
   }, [settings])
 
-  const refresh = useCallback(async (showLoader = false) => {
+  const refresh = useCallback(async (options?: { showLoader?: boolean; force?: boolean }) => {
+    const showLoader = options?.showLoader ?? false
+    const force = options?.force ?? false
     const requestId = ++requestRef.current
+    lastRefreshStartedRef.current = Date.now()
     if (showLoader) setLoading(true)
     else setRefreshing(true)
     setError('')
     try {
+      const nowMs = Date.now()
       const scoreboard = await getScoreboard()
       const results: { id: string; data?: PlayerTracking; error?: string }[] = await Promise.all(subscriptions.map(async (subscription) => {
         try {
+          const cached = trackingRef.current[subscription.id]
+          const matchesTeam = Boolean(
+            cached?.game && (cached.game.home.id === subscription.team.id || cached.game.away.id === subscription.team.id),
+          )
+          if (!force && cached && !cached.error && matchesTeam && isPreGameWaiting(cached.game, nowMs)) {
+            const teamOnBoard = scoreboard.find(
+              (item) => item.home.id === subscription.team.id || item.away.id === subscription.team.id,
+            )
+            const canReuseCached = !teamOnBoard
+              || (teamOnBoard.id === cached.game!.id && isPreGameWaiting(teamOnBoard, nowMs))
+            if (canReuseCached) {
+              return {
+                id: subscription.id,
+                data: {
+                  game: teamOnBoard || cached.game,
+                  status: cached.status,
+                  error: '',
+                },
+              }
+            }
+          }
           const relevantGame = await getRelevantGame(subscription, scoreboard)
           const playerStatus = relevantGame ? await getPlayerStatus(relevantGame, subscription.id) : null
           return { id: subscription.id, data: { game: relevantGame, status: playerStatus, error: '' } }
@@ -525,17 +566,17 @@ export default function App() {
       }))
       if (requestId !== requestRef.current) return
       setGames(scoreboard)
-      setTracking((current) => {
-        const next = { ...current }
-        results.forEach((result) => {
-          next[result.id] = result.data || {
-            game: current[result.id]?.game || null,
-            status: current[result.id]?.status || null,
-            error: result.error || '数据同步失败',
-          }
-        })
-        return next
+      const nextTracking: Record<string, PlayerTracking> = {}
+      results.forEach((result) => {
+        const previous = trackingRef.current[result.id]
+        nextTracking[result.id] = result.data || {
+          game: previous?.game || null,
+          status: previous?.status || null,
+          error: result.error || '数据同步失败',
+        }
       })
+      trackingRef.current = nextTracking
+      setTracking(nextTracking)
       setLastSync(new Date())
     } catch (cause) {
       if (requestId !== requestRef.current) return
@@ -548,22 +589,53 @@ export default function App() {
     }
   }, [subscriptions])
 
+  const hasSynced = lastSync !== null
+  const preGameWakeAt = (() => {
+    if (error || !hasSynced || !subscriptions.length) return null
+    let earliestWakeAt: number | null = null
+    for (const subscription of subscriptions) {
+      const entry = tracking[subscription.id]
+      if (!entry || entry.error) return null
+      const wakeAt = getPreGameWakeAt(entry.game)
+      if (wakeAt === null) return null
+      if (earliestWakeAt === null || wakeAt < earliestWakeAt) earliestWakeAt = wakeAt
+    }
+    return earliestWakeAt
+  })()
+  const isPreGameStandby = preGameWakeAt !== null && +now < preGameWakeAt
+
   useEffect(() => {
-    void refresh(true)
+    void refresh({ showLoader: true })
   }, [refresh])
 
   useEffect(() => {
-    if (!monitoring) return
+    const wasStandby = prevStandbyRef.current
+    prevStandbyRef.current = isPreGameStandby
+
+    if (!monitoring || (!hasSynced && !error) || isPreGameStandby) return
+
+    if (wasStandby && preGameWakeAt !== null) void refresh()
     const timer = window.setInterval(() => void refresh(), settings.interval * 1000)
     return () => window.clearInterval(timer)
-  }, [monitoring, refresh, settings.interval])
+  }, [error, hasSynced, isPreGameStandby, monitoring, preGameWakeAt, refresh, settings.interval])
 
   useEffect(() => {
+    const maybeRefreshOnReturn = () => {
+      if (!monitoring) return
+      const nowMs = Date.now()
+      if (preGameWakeAt !== null && nowMs < preGameWakeAt) return
+      if (isPreGameStandby) {
+        setNow(new Date(nowMs))
+        return
+      }
+      if (nowMs - lastRefreshStartedRef.current < 2000) return
+      void refresh()
+    }
     const onVisibilityChange = () => {
-      if (monitoring && document.visibilityState === 'visible') void refresh()
+      if (document.visibilityState === 'visible') maybeRefreshOnReturn()
     }
     const onPageShow = (event: PageTransitionEvent) => {
-      if (monitoring && event.persisted) void refresh()
+      if (event.persisted) maybeRefreshOnReturn()
     }
     document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('pageshow', onPageShow)
@@ -571,7 +643,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('pageshow', onPageShow)
     }
-  }, [monitoring, refresh])
+  }, [isPreGameStandby, monitoring, preGameWakeAt, refresh])
 
   const sendNotification = useCallback(async (title: string, body: string, options: { playerId: string; gameId?: string }) => {
     let delivered = false
@@ -714,7 +786,8 @@ export default function App() {
     })
   }
 
-  const nextRefresh = lastSync && monitoring
+  const isCurrentGameWaiting = !dataError && isPreGameWaiting(game, +now)
+  const nextRefresh = lastSync && monitoring && !isPreGameStandby
     ? Math.max(0, settings.interval - Math.floor((+now - +lastSync) / 1000))
     : null
   const liveGames = games.filter((item) => item.state === 'in')
@@ -732,7 +805,10 @@ export default function App() {
                 : game.state === 'in' ? '尚未登场' : '未检测到出场记录'
   const statusDescription = loading ? '正在获取最新比赛与球员数据…'
     : !game ? '没有找到该球员的近期赛程，请稍后再来看看。'
-      : game.state === 'pre' ? `${formatGameDate(game.date)} 开赛，监测已就绪。`
+      : game.state === 'pre'
+        ? isCurrentGameWaiting
+          ? `${formatGameDate(game.date)} 开赛，开赛前 5 分钟自动开始刷新。`
+          : `${formatGameDate(game.date)} 开赛，监测已就绪。`
         : isOnCourt ? `${player.chineseName} 当前正在场上比赛，实时数据持续更新中。`
           : game.state === 'in' && isPlayed ? `${player.chineseName} 本场已经登场，目前不在场上；回到场上后状态会自动更新。`
             : isPlayed ? `${player.chineseName} 已在本场比赛中登场。`
@@ -779,7 +855,7 @@ export default function App() {
               <div className="player-hero">
                 <div className="court-lines" />
                 <div className="player-info">
-                  <div className="hero-topline"><span className={`monitor-badge ${monitoring ? '' : 'paused'}`}><i />{monitoring ? '实时监测中' : '监测已暂停'}</span><span>#{player.jersey} · {player.position}</span></div>
+                  <div className="hero-topline"><span className={`monitor-badge ${monitoring ? '' : 'paused'}`}><i />{monitoring ? (isPreGameStandby ? '开赛自动监测' : '实时监测中') : '监测已暂停'}</span><span>#{player.jersey} · {player.position}</span></div>
                   <div className="player-name"><span>{player.team.abbreviation} · {player.position}</span><h2>{player.chineseName}</h2><p>{player.name}</p></div>
                   <div className="player-meta"><img src={player.team.logo} alt="" /><span>{player.team.name}</span><i /><span>{player.team.displayName}</span></div>
                   <button className="switch-player" onClick={() => setSearchOpen(true)}><Search size={15} />切换球员<ChevronRight size={15} /></button>
@@ -788,7 +864,7 @@ export default function App() {
               </div>
 
               <section className="card matchup-card">
-                <div className="card-heading"><div><span className="eyebrow">MATCHUP</span><h3>{game?.state === 'post' ? '最近一场' : '本场比赛'}</h3></div><div className="matchup-heading-meta">{game && <span className={`game-state ${game.state}`}>{game.state === 'in' && <i />}{gameStateLabel(game)}</span>}<span className={`score-sync-status ${refreshing ? 'syncing' : ''}`} title={monitoring && nextRefresh !== null ? `${nextRefresh} 秒后自动更新` : '自动更新已暂停'}><RefreshCw size={10} className={refreshing ? 'spin' : ''} />{refreshing ? '更新中' : lastSync ? `更新于 ${formatTime(lastSync)}` : '等待更新'}</span></div></div>
+                <div className="card-heading"><div><span className="eyebrow">MATCHUP</span><h3>{game?.state === 'post' ? '最近一场' : '本场比赛'}</h3></div><div className="matchup-heading-meta">{game && <span className={`game-state ${game.state}`}>{game.state === 'in' && <i />}{gameStateLabel(game)}</span>}<span className={`score-sync-status ${refreshing ? 'syncing' : ''}`} title={!monitoring ? '自动更新已暂停' : isCurrentGameWaiting ? '比赛未开始，开赛前 5 分钟自动恢复更新' : nextRefresh !== null ? `${nextRefresh} 秒后自动更新` : '等待更新'}><RefreshCw size={10} className={refreshing ? 'spin' : ''} />{refreshing ? '更新中' : lastSync ? `更新于 ${formatTime(lastSync)}` : '等待更新'}</span></div></div>
                 {loading && !game ? <div className="matchup-loading"><LoaderCircle className="spin" size={26} /><span>正在匹配赛程</span></div> : game ? (
                   <>
                     <div className="matchup-teams">
@@ -819,11 +895,15 @@ export default function App() {
                   <div className="card-heading">
                     <div><span className="eyebrow">LIVE STATUS</span><h3>实时上场状态</h3></div>
                     <div className="sync-controls">
-                      {nextRefresh !== null && !refreshing && <span>{nextRefresh}s 后刷新</span>}
-                      <button className="icon-button" onClick={() => void refresh()} disabled={refreshing || loading} aria-label="立即刷新"><RefreshCw size={17} className={refreshing ? 'spin' : ''} /></button>
+                      {!refreshing && monitoring && (
+                        isCurrentGameWaiting
+                          ? <span>开赛前自动刷新</span>
+                          : nextRefresh !== null && <span>{nextRefresh}s 后刷新</span>
+                      )}
+                      <button className="icon-button" onClick={() => void refresh({ force: true })} disabled={refreshing || loading} aria-label="立即刷新"><RefreshCw size={17} className={refreshing ? 'spin' : ''} /></button>
                     </div>
                   </div>
-                  {dataError && <div className="error-banner"><CircleAlert size={16} />{dataError}<button onClick={() => void refresh()}>重试</button></div>}
+                  {dataError && <div className="error-banner"><CircleAlert size={16} />{dataError}<button onClick={() => void refresh({ force: true })}>重试</button></div>}
                   <div className="status-display">
                     <div className={`status-orb ${statusKind}`}>
                       {loading ? <LoaderCircle className="spin" size={30} /> : isOnCourt ? <CheckCheck size={34} /> : game?.state === 'in' ? <Radio size={32} /> : isPlayed ? <CheckCheck size={31} /> : <Clock3 size={31} />}
@@ -877,7 +957,7 @@ export default function App() {
         {view === 'games' && (
           <section className="games-view">
             <div className="view-banner"><div><span className="eyebrow">NBA SCHEDULE</span><h2>今天的赛场，精彩纷呈。</h2><p>点击任意比赛查看详情。所有时间均为你的本地时间。</p></div><div className="date-tile"><CalendarDays size={22} /><strong>{new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(now)}</strong><span>{new Intl.DateTimeFormat('zh-CN', { weekday: 'long' }).format(now)}</span></div></div>
-            {error && <div className="error-banner"><CircleAlert size={16} />{error}<button onClick={() => void refresh()}>重试</button></div>}
+            {error && <div className="error-banner"><CircleAlert size={16} />{error}<button onClick={() => void refresh({ force: true })}>重试</button></div>}
             {loading ? <div className="page-loading"><LoaderCircle className="spin" size={28} />正在获取今日赛程…</div> : games.length ? <div className="all-games-grid">{games.map((item) => <GameListCard key={item.id} game={item} onClick={() => setPreviewGame(item)} />)}</div> : <div className="page-loading"><CalendarDays size={28} />今日暂无 NBA 比赛</div>}
           </section>
         )}

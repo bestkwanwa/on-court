@@ -102,10 +102,21 @@ interface RawAthleteEntry {
   reason?: string
 }
 
+const inFlight = new Map<string, Promise<unknown>>()
+
 async function request<T>(path: string): Promise<T> {
-  const response = await fetch(path)
-  if (!response.ok) throw new Error('数据服务暂时不可用')
-  return response.json() as Promise<T>
+  const existing = inFlight.get(path)
+  if (existing) return existing as Promise<T>
+  const pending = fetch(path)
+    .then((response) => {
+      if (!response.ok) throw new Error('数据服务暂时不可用')
+      return response.json() as Promise<T>
+    })
+    .finally(() => {
+      inFlight.delete(path)
+    })
+  inFlight.set(path, pending)
+  return pending
 }
 
 function mapTeam(raw: RawTeam): Team {
@@ -198,10 +209,15 @@ async function getSchedule(teamId: string): Promise<Game[]> {
 }
 
 export async function getRelevantGame(player: Player, scoreboard?: Game[]): Promise<Game | null> {
-  const [today, schedule] = await Promise.all([
-    scoreboard ? Promise.resolve(scoreboard) : getScoreboard(),
-    getSchedule(player.team.id),
-  ])
+  const today = scoreboard || await getScoreboard()
+  const todayTeamGames = today.filter(
+    (game) => game.home.id === player.team.id || game.away.id === player.team.id,
+  )
+  const activeToday = todayTeamGames.find((game) => game.state === 'in')
+    || todayTeamGames.filter((game) => game.state === 'pre').sort((a, b) => +new Date(a.date) - +new Date(b.date))[0]
+  if (activeToday) return activeToday
+
+  const schedule = await getSchedule(player.team.id)
   const uniqueGames = new Map([...schedule, ...today].map((game) => [game.id, game]))
   const games = [...uniqueGames.values()].filter(
     (game) => game.home.id === player.team.id || game.away.id === player.team.id,
